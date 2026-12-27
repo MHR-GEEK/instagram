@@ -1,0 +1,6 @@
+# Create By https://t.me/TechMethod | @TribhujBhai
+node_modules/
+.vercel/
+.env
+.env.*
+!.env.example
