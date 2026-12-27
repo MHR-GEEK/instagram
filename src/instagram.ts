@@ -112,6 +112,12 @@ export function normalizeUsername(input: string): string | null {
   return s;
 }
 
+function cleanSessionId(sessionid?: string): string | undefined {
+  if (!sessionid) return undefined;
+  const cleaned = sessionid.trim().replace(/^sessionid=/i, "").trim();
+  return cleaned || undefined;
+}
+
 function headers(sessionid?: string): Record<string, string> {
   const h: Record<string, string> = {
     "user-agent": UA,
@@ -121,7 +127,8 @@ function headers(sessionid?: string): Record<string, string> {
     "accept-language": "en-US,en;q=0.9",
     referer: "https://www.instagram.com/",
   };
-  if (sessionid) h.cookie = `sessionid=${sessionid}`;
+  const sid = cleanSessionId(sessionid);
+  if (sid) h.cookie = `sessionid=${sid}`;
   return h;
 }
 
@@ -302,30 +309,37 @@ async function fromWebProfileInfo(username: string, sessionid?: string): Promise
   });
 }
 
-function extractContext(html: string): any | null {
+function extractContextJson(html: string): any | null {
   const key = '"contextJSON":';
   const i = html.indexOf(key);
   if (i < 0) return null;
   let j = i + key.length;
-  while (j < html.length && html[j] !== '"') j++;
+  while (j < html.length && /\s/.test(html[j])) j++;
+  if (html[j] !== '"') return null;
   let k = j + 1;
   while (k < html.length) {
     if (html[k] === "\\") k += 2;
     else if (html[k] === '"') break;
     else k++;
   }
+  if (k >= html.length || html[k] !== '"') return null;
   try {
     const raw = JSON.parse(html.slice(j, k + 1));
-    const parsed = JSON.parse(raw);
-    return parsed?.context ?? parsed;
+    return JSON.parse(raw);
   } catch {
     return null;
   }
 }
 
+function extractContext(html: string): any | null {
+  const parsed = extractContextJson(html);
+  return parsed ? (parsed.context ?? parsed) : null;
+}
+
 async function fromEmbed(username: string, sessionid?: string): Promise<Profile | null> {
+  const sid = cleanSessionId(sessionid);
   const res = await fetch(`https://www.instagram.com/${encodeURIComponent(username)}/embed/`, {
-    headers: { "user-agent": "Mozilla/5.0", "accept-language": "en-US,en;q=0.9", ...(sessionid ? { cookie: `sessionid=${sessionid}` } : {}) },
+    headers: { "user-agent": "Mozilla/5.0", "accept-language": "en-US,en;q=0.9", ...(sid ? { cookie: `sessionid=${sid}` } : {}) },
   });
   if (!res.ok) return null;
   const ctx = extractContext(await res.text());
@@ -365,19 +379,24 @@ async function fromEmbed(username: string, sessionid?: string): Promise<Profile 
 }
 
 export async function getProfile(username: string, sessionid?: string): Promise<Profile> {
+  const sid = cleanSessionId(sessionid);
   let firstError: unknown = null;
+  let sawNotFound = false;
   try {
-    const full = await fromWebProfileInfo(username, sessionid);
+    const full = await fromWebProfileInfo(username, sid);
     if (full) return full;
   } catch (e: any) {
-    if (e?.status === 404) throw e;
-    firstError = e;
+    if (e?.status === 404) sawNotFound = true;
+    else firstError = e;
   }
-  const basic = await fromEmbed(username, sessionid).catch((e) => {
+  const basic = await fromEmbed(username, sid).catch((e) => {
     firstError = firstError ?? e;
     return null;
   });
   if (basic) return basic;
+  if (sawNotFound) {
+    throw Object.assign(new Error("User not found"), { status: 404 });
+  }
   throw Object.assign(
     new Error(
       "Profile could not be loaded. The username may not exist, or Instagram is rate-limiting this server. Set a SESSIONID secret for full data.",
@@ -448,18 +467,19 @@ export async function getMediaPage(
   cursor: string | undefined,
   sessionid?: string,
 ): Promise<MediaPage> {
+  const sid = cleanSessionId(sessionid);
   const matches = (p: Post) =>
     kind === "all" ? true : kind === "video" ? p.is_video : kind === "reel" ? p.is_reel : p.media_type === kind;
-  if (sessionid && profile.id) {
+  if (sid && profile.id) {
     if (kind === "video" || kind === "reel") {
-      const clips = await clipsPage(profile.id, sessionid, Math.max(limit, 12), cursor);
+      const clips = await clipsPage(profile.id, sid, Math.max(limit, 12), cursor);
       if (clips) return { items: clips.items.filter(matches).slice(0, limit), pagination: clips.pagination };
     }
     let pageCursor = cursor;
     const collected: Post[] = [];
     let pagination: Pagination | null = null;
     for (let page = 0; page < 5; page++) {
-      const feed = await feedPage(profile.id, sessionid, 33, pageCursor);
+      const feed = await feedPage(profile.id, sid, 33, pageCursor);
       if (!feed) break;
       pagination = feed.pagination;
       collected.push(...feed.items.filter(matches));
@@ -469,7 +489,7 @@ export async function getMediaPage(
     if (pagination && collected.length) return { items: collected.slice(0, limit), pagination };
     if (pagination && cursor) return { items: [], pagination };
   }
-  if (cursor && !sessionid) {
+  if (cursor && !sid) {
     throw Object.assign(
       new Error("Pagination needs your own Instagram sessionid. Set the SESSIONID secret or pass ?cookie=<sessionid>, then retry with the same cursor."),
       { status: 401 },
@@ -501,26 +521,16 @@ export function parseMediaUrl(input: string): { shortcode: string; kind: string 
 }
 
 function extractFullContext(html: string): any | null {
-  const key = '"contextJSON":';
-  const i = html.indexOf(key);
-  if (i < 0) return null;
-  let j = i + key.length;
-  while (j < html.length && html[j] !== '"') j++;
-  let k = j + 1;
-  while (k < html.length) {
-    if (html[k] === "\\") k += 2;
-    else if (html[k] === '"') break;
-    else k++;
-  }
-  try { return JSON.parse(JSON.parse(html.slice(j, k + 1))); } catch { return null; }
+  return extractContextJson(html);
 }
 
 export async function getMediaByUrl(input: string, sessionid?: string): Promise<MediaInfo> {
   const parsed = parseMediaUrl(input);
   if (!parsed) throw Object.assign(new Error("Missing or invalid Instagram video/post link. Example: /api/video?url=https://www.instagram.com/reel/XXXX/"), { status: 400 });
   const { shortcode } = parsed;
+  const sid = cleanSessionId(sessionid);
   const res = await fetch(`https://www.instagram.com/p/${encodeURIComponent(shortcode)}/embed/`, {
-    headers: { "user-agent": "Mozilla/5.0", "accept-language": "en-US,en;q=0.9", ...(sessionid ? { cookie: `sessionid=${sessionid}` } : {}) },
+    headers: { "user-agent": "Mozilla/5.0", "accept-language": "en-US,en;q=0.9", ...(sid ? { cookie: `sessionid=${sid}` } : {}) },
   }).catch(() => null);
   if (res?.ok) {
     const full = extractFullContext(await res.text());

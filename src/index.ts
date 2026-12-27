@@ -124,6 +124,13 @@ async function handleVideo(request: Request, env: Env): Promise<Response> {
   });
 }
 
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="1" x2="1" y2="0"><stop offset="0%" stop-color="#f09433"/><stop offset="25%" stop-color="#e6683c"/><stop offset="50%" stop-color="#dc2743"/><stop offset="75%" stop-color="#cc2366"/><stop offset="100%" stop-color="#bc1888"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#g)"/><rect x="15" y="15" width="34" height="34" rx="10" fill="none" stroke="#fff" stroke-width="4.5"/><circle cx="32" cy="32" r="8.5" fill="none" stroke="#fff" stroke-width="4.5"/><circle cx="42.5" cy="21.5" r="2.7" fill="#fff"/></svg>`;
+
+function normalizePath(pathname: string): string {
+  const collapsed = pathname.replace(/\/{2,}/g, "/");
+  return collapsed.length > 1 ? collapsed.replace(/\/+$/, "") || "/" : "/";
+}
+
 async function handleAvatar(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const { username, cookie } = await readInput(request);
@@ -131,7 +138,12 @@ async function handleAvatar(request: Request, env: Env): Promise<Response> {
   const profile = await getProfile(username, cookie || env.SESSIONID);
   const pic = profile.profile_pic_url_hd || profile.profile_pic_url;
   if (!pic) return fail("Profile picture not available", 404);
-  const img = await fetch(pic);
+  const img = await fetch(pic, {
+    headers: {
+      "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      accept: "image/*,*/*;q=0.8",
+    },
+  });
   if (!img.ok || !img.body) return fail("Profile picture could not be loaded", 502);
   const headers: Record<string, string> = {
     "content-type": img.headers.get("content-type") || "image/jpeg",
@@ -148,18 +160,29 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const origin = url.origin;
-    if (request.method === "OPTIONS") return new Response(null, { headers: CORS_HEADERS });
+    const pathname = normalizePath(url.pathname);
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS_HEADERS });
     try {
-      switch (url.pathname) {
+      switch (pathname) {
         case "/":
           return new Response(landingPage(origin), {
-            headers: { "content-type": "text/html; charset=utf-8", ...CORS_HEADERS },
+            headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache", ...CORS_HEADERS },
           });
         case "/docs":
           return new Response(docsPage(origin), {
-            headers: { "content-type": "text/html; charset=utf-8", ...CORS_HEADERS },
+            headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache", ...CORS_HEADERS },
+          });
+        case "/favicon.ico":
+        case "/favicon.svg":
+          return new Response(FAVICON_SVG, {
+            headers: { "content-type": "image/svg+xml; charset=utf-8", "cache-control": "public, max-age=604800", ...CORS_HEADERS },
+          });
+        case "/robots.txt":
+          return new Response("User-agent: *\nAllow: /\n", {
+            headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=86400", ...CORS_HEADERS },
           });
         case "/api":
+        case "/api/index":
           return ok({
             service: "Instagram Information API",
             version: VERSION,
